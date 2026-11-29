@@ -49,3 +49,18 @@ FROM audit_native.events
 WHERE key = 'data_watch'
 ORDER BY event_time DESC
 LIMIT 10;
+
+
+-- -----------------------------------------------------------------------------
+-- 4. Who deleted which file: the question the lab starts from. Rerun it
+--    right after generate_events.sh to see the real table lag by up to 60 s.
+-- -----------------------------------------------------------------------------
+SELECT event_time, who, action, file
+FROM audit_fdw.events
+WHERE key = 'data_watch' AND action LIKE 'delete%'
+ORDER BY event_time DESC;
+
+SELECT event_time, who, action, file
+FROM audit_native.events
+WHERE key = 'data_watch' AND action LIKE 'delete%'
+ORDER BY event_time DESC;

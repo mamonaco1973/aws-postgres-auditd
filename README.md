@@ -1,12 +1,31 @@
-# Audit logs in PostgreSQL: a virtual table vs a real one
+# Postgres + auditd: Query Audit Logs With SQL
 
-Two ways to query the Linux audit trail from **PostgreSQL 18**, side by side
-on one Ubuntu 26.04 host, with the same columns:
+Someone deleted a file on your Linux server. **auditd** knows who did it,
+but its log is not built for people: every action is split into several raw
+records, tied together only by a timestamp and an event number, with users
+shown as numeric IDs. This lab puts that audit trail into **PostgreSQL 18**,
+so one simple SQL query tells you who deleted which file:
+
+```sql
+SELECT event_time, who, action, file
+FROM audit_native.events
+WHERE key = 'data_watch' AND action LIKE 'delete%'
+ORDER BY event_time DESC;
+```
+
+It builds the audit table **two ways**, side by side on one Ubuntu 26.04
+host, with the same columns, and compares them on the same audit trail:
 
 | | Table | How it gets its rows |
 |---|---|---|
-| **Virtual** | `audit_fdw.events` | rebuilt from `/var/log/audit` (active, rotated and `.gz` files) on **every query**, through `file_fdw` |
-| **Real** | `audit_native.events` | written by a **60-second ingest** and indexed |
+| **Virtual** | `audit_fdw.events` | stores nothing; rebuilt from `/var/log/audit` (active, rotated and `.gz` files) on **every query**, through `file_fdw` |
+| **Real** | `audit_native.events` | copied in by a **60-second ingest** and indexed, the usual approach |
+
+**The verdict:** use the virtual table for occasional checks on recent
+activity; use the real table for anything you run often, like dashboards,
+reports and long-term history. Because both share the same columns, you
+can keep both, as this lab does. The numbers behind that are in
+[Findings](#findings).
 
 A benchmark suite measures the two on identical data: query latency, how
 fast a new event shows up, disk space and log rotation (it also has a
@@ -14,6 +33,56 @@ concurrent-users phase, not yet in the findings). A **pgweb** host gives
 you a browser client.
 
 ![pgweb](pgweb.png)
+
+## Why auditd needs help
+
+auditd collects audit events from the Linux kernel. Here one rule,
+`-w /data -p wa -k data_watch`, tells it to watch the `/data` folder, so
+every write, delete or permission change there lands in
+`/var/log/audit/audit.log`, with the user behind it. This is what a single
+`rm /data/report.txt` looks like in that log (trimmed):
+
+```
+type=SYSCALL msg=audit(1764160841.218:4471): arch=c000003e syscall=263
+  success=yes exit=0 items=2 ppid=2214 pid=2390 auid=1002 uid=1002 ...
+  comm="rm" exe="/usr/bin/rm" key="data_watch"
+type=CWD msg=audit(1764160841.218:4471): cwd="/home/bob"
+type=PATH msg=audit(1764160841.218:4471): item=0 name="/data/" ...
+  nametype=PARENT
+type=PATH msg=audit(1764160841.218:4471): item=1 name="/data/report.txt"
+  ... ouid=1001 nametype=DELETE
+type=PROCTITLE msg=audit(1764160841.218:4471):
+  proctitle=726D002F646174612F7265706F72742E747874
+```
+
+Five records, one event: they share only the `1764160841.218:4471`
+timestamp and serial number, the syscall is a number (263 is `unlinkat`),
+the user is `auid=1002`, and the command line is hex. On a busy server they
+are interleaved with every other event.
+
+That is why auditd ships with **ausearch**. It stitches the records back
+into one event, with names instead of IDs, lets you search by user, file or
+time, and can print each event as a CSV row (`ausearch --format csv`):
+`bob`, `deleted`, `/data/report.txt`, `success`. **Both tables in this lab
+are built on that CSV**; they differ only in *when* ausearch runs: on every
+query, or once a minute.
+
+## The two approaches at a glance
+
+| | Virtual table (`audit_fdw`) | Real table (`audit_native`) |
+|---|---|---|
+| **Built on** | a `file_fdw` foreign table (ships with PostgreSQL) whose wrapper streams the whole log chain, `.gz` files included, through ausearch | a systemd timer that runs `ausearch --checkpoint` every 60 s and `COPY`s only the new events into an indexed table |
+| **Fresh** | always current | about a minute behind |
+| **Speed** | no shortcut: even a narrow filter reads every log file first, so queries slow down as the logs grow | an index retrieves just the matching rows: milliseconds |
+| **Storage** | none; the logs are the table | a second copy of the data, plus indexes |
+| **History** | ends when the logs are rotated away or deleted | kept after the logs are gone |
+| **Operations** | nothing to run | a pipeline you must monitor (`audit_native.ingest_log`) |
+| **Where it runs** | PostgreSQL must be on the same server as the logs: not RDS or Aurora | any PostgreSQL the ingest can connect to (here, the same host) |
+
+The real table's ingest is built so nothing is lost or doubled: the
+checkpoint moves only after the copy commits, a unique key stops any event
+being stored twice, and the rotation script runs the load before a log file
+is compressed. Details are in [How it works](#how-it-works).
 
 | Piece | Where | Role |
 |---|---|---|
@@ -253,6 +322,38 @@ briefly trail the virtual table's.
    WHERE key = 'data_watch'
    ORDER BY event_time DESC LIMIT 10;
    ```
+
+4. **Who deleted which file**, the question this lab starts from.
+
+   Virtual table:
+
+   ```sql
+   SELECT event_time, who, action, file
+   FROM audit_fdw.events
+   WHERE key = 'data_watch' AND action LIKE 'delete%'
+   ORDER BY event_time DESC;
+   ```
+
+   Real table:
+
+   ```sql
+   SELECT event_time, who, action, file
+   FROM audit_native.events
+   WHERE key = 'data_watch' AND action LIKE 'delete%'
+   ORDER BY event_time DESC;
+   ```
+
+5. **Freshness.** Open a shell on the server with the `aws ssm
+   start-session` command `validate.sh` printed, and run one round of the
+   event generator, which (among other things) deletes another file as
+   `bob`:
+
+   ```bash
+   sudo bash /opt/aws-postgres-auditd/01-server/bench/generate_events.sh
+   ```
+
+   Rerun query 4 straight away. The virtual table already has the new
+   delete; the real table gets it at its next load, up to a minute later.
 
 ## Findings
 
