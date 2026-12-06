@@ -224,8 +224,8 @@ on synthetic ENRICHED logs, 2026-12-06; not yet on a deployed lab.
   failure if it was killed by a signal **or exited > 128**; exit 1 fails the
   query. dash 0.5.12 does **not** exec a single `sh -c` command, so
   PostgreSQL sees sh's 141. `raw` re-raises SIGPIPE on itself when awk dies
-  of it. `utf8-clean` (Python) then logs a BrokenPipeError traceback to the
-  server log: noise, not an error. `events` had the same problem (it turned
+  of it. `utf8-clean` (Python) restores default SIGPIPE so it ends quietly
+  (it used to log a BrokenPipeError traceback per LIMIT query). `events` had the same problem (it turned
   awk's 141 into `die`, so pgweb's table browser failed with "exited with
   exit code 1"); fixed 2026-12-06 the same way, verified in the container.
 
