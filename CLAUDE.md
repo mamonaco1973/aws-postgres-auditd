@@ -12,8 +12,14 @@ columns** over the Linux audit logs:
 - `audit_native.events`, a **real** table that a 60-second
   `ausearch --checkpoint` ingest writes and indexes.
 
-`01-server/bench/` measures the two against each other. Raw audit records
-are out of scope.
+`01-server/bench/` measures the two against each other.
+
+Beside them, two more virtual views read the raw records without ausearch,
+for comparison with `audit_fdw.events` (`sql/05-fdw-raw.sql`, wrapper
+`fdw/raw` + `fdw/raw-split.awk`): `audit_fdw.raw_records` (one row per log
+line, fields as jsonb) and `audit_fdw.raw_events` (SYSCALL/CWD/PATH per
+event, with `operation`, `skip_reason`, `op_path`, `op_new_path`). See
+"Raw records" below.
 
 Single Terraform phase in `01-server/`. No modules, no workspaces, no Packer.
 
@@ -70,8 +76,8 @@ VPC auditd-vpc 10.0.0.0/24 (us-east-2)
 | `01-server/scripts/install_server.sh` | cloud-init (templatefile): clone repo, run stage two |
 | `01-server/scripts/setup_server.sh` | stage two: packages, auditd, wrappers, PostgreSQL, pgweb, seed demo |
 | `01-server/audit/` | `data.rules`, `auditd_conf.sh`, `audit-rotate`, tmpfiles for the lock |
-| `01-server/fdw/` | `common.sh`, `events`, `utf8-clean`, `csv-repair.awk`, `audit-ingest` |
-| `01-server/sql/01..04-*.sql` | roles/schemas, `log_files`, virtual table (`events_csv` → `events`), real table + ingest bookkeeping |
+| `01-server/fdw/` | `common.sh`, `events`, `raw`, `utf8-clean`, `csv-repair.awk`, `raw-split.awk`, `audit-ingest` |
+| `01-server/sql/01..05-*.sql` | roles/schemas, `log_files`, virtual table (`events_csv` → `events`), real table + ingest bookkeeping, raw views (`raw_csv` → `raw_records` → `raw_events`) |
 | `01-server/sql/queries.sql` | the README "Try it" walkthrough |
 | `01-server/systemd/` | ingest + rotate services/timers, PostgreSQL cgroup accounting drop-in |
 | `01-server/bench/` | generator, corpus synthesizer, query files, `run_bench.sh`, `rotation_test.sh`, `summarize.py` |
@@ -88,10 +94,11 @@ VPC auditd-vpc 10.0.0.0/24 (us-east-2)
   `SECURITY DEFINER` functions, because `program` needs
   `pg_execute_server_program`); `audit_reader` (LOGIN, SELECT on
   `audit_fdw.events`, `audit_fdw.log_files`, `audit_native.events`,
-  `ingest_log`, `ingest_lag`;
-  EXECUTE on `to_event` and `list_log_files`, which those views call;
-  `statement_timeout 5min`). Not on `events_csv`: the view reads it with
-  its owner's privileges.
+  `ingest_log`, `ingest_lag`, `audit_fdw.raw_records`, `audit_fdw.raw_events`;
+  EXECUTE on `to_event`, `list_log_files`, `hex_to_bigint`, `decode_value`,
+  `join_cwd` and `open_flags`, which those views and queries call;
+  `statement_timeout 5min`). Not on `events_csv` or `raw_csv`: the views
+  read them with their owner's privileges.
 - OS: group `auditread` = auditd `log_group`; `postgres` is a member: read
   `/var/log/audit`, never write.
 
@@ -113,7 +120,7 @@ pgweb starts with no connection; enter it in the browser:
 | Where | What |
 |---|---|
 | `/root/userdata.log` | cloud-init stage one and two |
-| `/root/db_setup.log` | SQL 01–04 output |
+| `/root/db_setup.log` | SQL 01–05 output |
 | `/root/pgweb.log` | pgweb download and service status |
 | `/root/bootstrap.done` | marker validate.sh waits for |
 | `journalctl -u audit-ingest` | native ingest runs (also `audit_native.ingest_log`) |
@@ -194,6 +201,33 @@ Other things learned:
 - Multicorn2 (README of current mirrors): v3.1 supports PostgreSQL through 18,
   latest v3.2; the original `pgsql-io/multicorn2` repository returned 404 in
   Nov 2026. Not in the Ubuntu archive.
+
+## Raw records
+
+Verified in an Ubuntu 26.04 container (PostgreSQL 18, ausearch 4.1.2, mawk)
+on synthetic ENRICHED logs, 2026-12-06; not yet on a deployed lab.
+
+- Parsing is in `raw-split.awk` (POSIX awk: Ubuntu's awk is **mawk**, no
+  gensub/strtonum). It splits each line once on spaces and rejoins quoted
+  values (`msg='...'`); a regex loop over the line was ~60 µs/line. Now
+  ~40 µs/line on mawk (gawk is 2x slower): 120K lines (20K events) in ~5 s,
+  ~7–10 s per query through PostgreSQL. ausearch on the same chain: ~1 s.
+- `raw_csv` is CSV with delimiter `E'\x02'`, quote `E'\x01'`; columns are
+  typed (the awk output is ours). 0x01/0x02/CR in a line become the text
+  `\x01`/`\x02`/`\r` (auditd hex-encodes such bytes, so it shouldn't happen).
+- Hex values are decoded in SQL (`decode_value`, plpgsql; exception block
+  only for hex). Non-UTF-8 bytes come out as `\xNN`.
+- `event_time` is built from "SEC.MSS" without floats; it joins
+  `audit_fdw.events` on (event_time, serial) for every syscall event.
+- `syscall` is the ENRICHED name, else an x86_64 table, else the number.
+- **LIMIT / SIGPIPE.** On an early stop PostgreSQL 18 ignores the program's
+  failure if it was killed by a signal **or exited > 128**; exit 1 fails the
+  query. dash 0.5.12 does **not** exec a single `sh -c` command, so
+  PostgreSQL sees sh's 141. `raw` re-raises SIGPIPE on itself when awk dies
+  of it. `utf8-clean` (Python) then logs a BrokenPipeError traceback to the
+  server log: noise, not an error. `audit_fdw.events` under a LIMIT fails
+  ("events ... exited with exit code 1": its wrapper turns awk's 141 into
+  `die`), pre-existing and left as is.
 
 ## Benchmarks
 

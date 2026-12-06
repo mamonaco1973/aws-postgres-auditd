@@ -134,6 +134,47 @@ file and a result. `audit_fdw.events_csv` holds that CSV as text;
 `audit_fdw.events` is the typed view you query. `file_fdw` has no filter
 pushdown, so every query reads every file, whatever its `WHERE` clause.
 
+### Raw records beside ausearch
+
+Two more virtual views read the same chain without ausearch, so you can
+check what ausearch made of the raw records:
+
+```
+audit_fdw.raw_events      SYSCALL + CWD + PATH grouped by (event_time, serial)
+  └─ audit_fdw.raw_records  one row per log line
+       └─ audit_fdw.raw_csv   file_fdw, program option
+            └─ wrapper "raw": per file, zcat -f | utf8-clean | raw-split.awk
+```
+
+- `raw_records` has the source file and line number, the record type,
+  `event_time` and `serial`, the `key=value` fields as `jsonb` (values
+  exactly as written, quotes and hex included), the ENRICHED fields after
+  the `0x1d` separator, and the original line.
+- `raw_events` keeps only the syscall, `a0`–`a3`, `success`, `exit`,
+  `items`, `uid`/`auid`, `exe`, `key`, `cwd` and, per path, `name`,
+  `nametype`, `inode`, `dev` and `mode`, with hex names decoded.
+  `complete` means the event has as many PATH records as `items`. On
+  successful, complete events, `operation` applies these rules:
+
+  | Operation | Rule |
+  |---|---|
+  | `READ` | `open`/`openat` read-only, with one PATH and it is `NORMAL` |
+  | `RENAME` / `MOVE` | `rename`/`renameat2`: `RENAME` if both `PARENT` items have the same inode |
+  | `CREATE` | `mkdir`/`mkdirat`, or `open`/`openat` with `O_CREAT` and without `O_APPEND` |
+  | `DELETE` | `unlink`, `unlinkat`, `rmdir` |
+  | `UPDATE` | `utimensat` |
+
+  Other events get a `skip_reason` (failed, incomplete, `O_APPEND`, an
+  unhandled syscall). `op_path` and `op_new_path` are the names involved,
+  with relative names joined to the CWD.
+
+The parsing happens in awk, not in SQL: SQL regexes over 100K records take
+about a minute. The awk output is CSV with delimiter `0x02` and quote `0x01`,
+so quotes and backslashes in a line pass through untouched.
+`01-server/sql/queries.sql` (queries 5–8) compares the views: row counts,
+ausearch's `action` beside the syscall, open flags and `operation`, a
+summary of that mapping, and the raw lines of the latest rename.
+
 ### The real table
 
 ```

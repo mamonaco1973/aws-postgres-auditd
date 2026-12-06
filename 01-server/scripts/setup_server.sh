@@ -72,11 +72,12 @@ chgrp auditread /var/log/audit/audit.log.* 2>/dev/null || true
 # 3) audit-fdw wrappers
 # ==============================================================================
 install -d -o root -g root -m 0755 /usr/local/lib/audit-fdw
-for f in common.sh events audit-ingest utf8-clean; do
+for f in common.sh events raw audit-ingest utf8-clean; do
   install -o root -g root -m 0755 "$SRV/fdw/$f" /usr/local/lib/audit-fdw/
 done
-install -o root -g root -m 0644 "$SRV/fdw/csv-repair.awk" \
-  /usr/local/lib/audit-fdw/
+for f in csv-repair.awk raw-split.awk; do
+  install -o root -g root -m 0644 "$SRV/fdw/$f" /usr/local/lib/audit-fdw/
+done
 
 # ==============================================================================
 # 4) PostgreSQL
@@ -116,7 +117,8 @@ done
 # ------------------------------------------------------------------------------
 {
   echo "NOTE: $(date -u) building auditdb"
-  for f in 01-database-roles 02-log-files 03-fdw-events 04-native; do
+  for f in 01-database-roles 02-log-files 03-fdw-events 04-native \
+           05-fdw-raw; do
     echo "NOTE: $f.sql"
     # Run from /tmp: postgres can't read root's working directory.
     (cd /tmp && runuser -u postgres -- psql -X -v ON_ERROR_STOP=1 \
