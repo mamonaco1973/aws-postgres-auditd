@@ -65,7 +65,10 @@ into one event, with names instead of IDs, lets you search by user, file or
 time, and can print each event as a CSV row (`ausearch --format csv`):
 `bob`, `deleted`, `/data/report.txt`, `success`. **Both tables in this lab
 are built on that CSV**; they differ only in *when* ausearch runs: on every
-query, or once a minute.
+query, or once a minute. Two more views, `audit_fdw.raw_records` and
+`audit_fdw.raw_events`, read the same logs *without* ausearch, so you can
+check its work against the raw records (see
+[Raw records beside ausearch](#raw-records-beside-ausearch)).
 
 ## The two approaches at a glance
 
@@ -89,7 +92,7 @@ is compressed. Details are in [How it works](#how-it-works).
 | **auditd-server** | `auditd-subnet-1` | Ubuntu 26.04, `m7i.large`, 60 GB gp3; everything below runs here |
 | **auditd 4.1.2** | auditd-server | watches `/data` (`-w /data -p wa -k data_watch`) and writes `/var/log/audit` |
 | **PostgreSQL 18** | auditd-server | `localhost:5432`, database `auditdb`: `audit_fdw` (virtual table) and `audit_native` (real table) |
-| **audit-fdw wrappers** | `/usr/local/lib/audit-fdw/` | what the foreign table runs: `zcat -f` over the chain, then `ausearch` |
+| **audit-fdw wrappers** | `/usr/local/lib/audit-fdw/` | what the foreign tables run: `zcat -f` over the chain, then `ausearch` (`events`) or `raw-split.awk` (`raw`, one row per log line) |
 | **audit-ingest.timer** | auditd-server | every 60 s, `ausearch --checkpoint` → `COPY` into `audit_native.events` |
 | **audit-rotate** | `/usr/local/sbin/` | rotates and compresses the chain (daily, or on demand) |
 | **pgweb** | auditd-server | port 80, no saved connection; you sign in as `audit_reader` |
@@ -99,7 +102,7 @@ is compressed. Details are in [How it works](#how-it-works).
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="architecture-dark.svg">
-  <img alt="A browser reaches pgweb on port 80 and signs in as audit_reader. pgweb queries PostgreSQL on localhost. The audit_fdw schema's foreign tables run wrapper scripts on every query, which pipe the whole /var/log/audit chain, oldest file first, through zcat and ausearch. auditd appends kernel events for the watched /data directory to the chain. Separately, audit-ingest runs every 60 seconds, reads new events with an ausearch checkpoint and copies them into the indexed audit_native.events table. audit-rotate runs the ingest, compresses the previous file and signals auditd to start a new one. The database passwords are in Secrets Manager." src="architecture-light.svg">
+  <img alt="A browser reaches pgweb on port 80 and signs in as audit_reader. pgweb queries PostgreSQL on localhost. The audit_fdw schema's foreign tables run wrapper scripts on every query, which pipe the whole /var/log/audit chain, oldest file first, through zcat and then ausearch, or, for the raw views, through an awk parser that keeps one row per log line. auditd appends kernel events for the watched /data directory to the chain. Separately, audit-ingest runs every 60 seconds, reads new events with an ausearch checkpoint and copies them into the indexed audit_native.events table. audit-rotate runs the ingest, compresses the previous file and signals auditd to start a new one. The database passwords are in Secrets Manager." src="architecture-light.svg">
 </picture>
 
 Regenerate with `python3 make_diagram.py`.

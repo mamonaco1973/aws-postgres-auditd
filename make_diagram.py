@@ -7,8 +7,9 @@ silently dropped. The README pairs them with <picture>, which GitHub honours.
 
 A README diagram is studied, not narrated, so it is COMPLETE rather than
 minimal: both read paths (the FDW wrappers reading the log chain on every
-query, and the 60-second ingest into the native table), the rotation job that
-reshapes the chain, auditd and the watched directory, and the secret store.
+query, through ausearch or, for the raw views, raw-split.awk; and the
+60-second ingest into the native table), the rotation job that reshapes the
+chain, auditd and the watched directory, and the secret store.
 
 The native path's edges are drawn DASHED: it is the conventional pipeline the
 FDW is being compared against, and it runs on a timer, not per query.
@@ -136,7 +137,7 @@ NODES.update({
     "fdw":      (COL[1], ROW[1], "blue", "database", "audit_fdw schema",
                  "PostgreSQL 18, file_fdw tables"),
     "wrappers": (COL[2], ROW[1], "purple", "terminal", "audit-fdw wrappers",
-                 "zcat -f | ausearch, shared lock"),
+                 "zcat -f | ausearch or raw-split.awk"),
     "native":   (COL[0], ROW[2], "blue", "database", "audit_native.events",
                  "PostgreSQL 18, indexed table"),
     "ingest":   (COL[1], ROW[2], "local", "clock", "audit-ingest.timer",
@@ -186,7 +187,9 @@ EDGES = {
 ALT = ("A browser reaches pgweb on port 80 and signs in as audit_reader. "
        "pgweb queries PostgreSQL on localhost. The audit_fdw schema's foreign "
        "tables run wrapper scripts on every query, which pipe the whole "
-       "/var/log/audit chain, oldest file first, through zcat and ausearch. "
+       "/var/log/audit chain, oldest file first, through zcat and then "
+       "ausearch, or, for the raw views, through an awk parser that keeps "
+       "one row per log line. "
        "auditd appends kernel events for the watched /data directory to the "
        "chain. Separately, audit-ingest runs every 60 seconds, reads new "
        "events with an ausearch checkpoint and copies them into the indexed "
